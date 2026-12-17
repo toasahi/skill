@@ -144,6 +144,10 @@ def apca(text, bg):
 
 RAYLEIGH_SEA_LEVEL = (5.8e-6, 13.5e-6, 33.1e-6)  # 1/m at 680, 550, 440 nm
 AIR_SCALE_HEIGHT = 8000.0  # m
+HAZE_SCALE_HEIGHT = 1200.0  # m
+EARTH_RADIUS = 6371000.0
+STEVENS_EXPONENT = 1 / 3  # perceived brightness grows as luminance to the power 0.33
+NOON_LUX = 100000.0
 
 
 def airmass(elevation_deg):
@@ -154,8 +158,48 @@ def airmass(elevation_deg):
 def sun_linear(elevation_deg, altitude_m=0.0, T=5772, haze_sigma=0.0):
 	"""Direct sunlight after the atmosphere. haze_sigma is grey Mie extinction at the ground, 3.912 / visibility."""
 	density = math.exp(-altitude_m / AIR_SCALE_HEIGHT)
-	tau = [(b + haze_sigma) * AIR_SCALE_HEIGHT * density * airmass(elevation_deg) for b in RAYLEIGH_SEA_LEVEL]
+	m = airmass(elevation_deg)
+	tau = [(b * AIR_SCALE_HEIGHT * density + haze_sigma * HAZE_SCALE_HEIGHT) * m for b in RAYLEIGH_SEA_LEVEL]
 	return tuple(c * math.exp(-t) for c, t in zip(blackbody_linear(T), tau))
+
+
+def sigma_air(altitude_m=0.0, visibility_km=0.0):
+	"""Extinction of air per metre at an altitude. Haze is grey Mie extinction from the local visibility."""
+	haze = 3.912 / (visibility_km * 1000) if visibility_km else 0.0
+	return tuple(b * math.exp(-altitude_m / AIR_SCALE_HEIGHT) + haze for b in RAYLEIGH_SEA_LEVEL)
+
+
+def sky_linear(view_elev, sun_elev, azimuth_diff=180.0, altitude_m=0.0, haze_sigma=0.0, T=5772, steps=200):
+	"""Single-scattering sky radiance, relative to a white matte surface facing a sun of irradiance 1."""
+	e, s = math.radians(view_elev), math.radians(sun_elev)
+	cos_t = math.sin(e) * math.sin(s) + math.cos(e) * math.cos(s) * math.cos(math.radians(azimuth_diff))
+	phase_r = 3 / (16 * math.pi) * (1 + cos_t * cos_t)
+	gm = 0.76
+	phase_m = (1 - gm * gm) / (4 * math.pi * (1 + gm * gm - 2 * gm * cos_t) ** 1.5)
+	r0 = EARTH_RADIUS + altitude_m
+	top = 60000.0
+	length = -r0 * math.sin(e) + math.sqrt((r0 * math.sin(e)) ** 2 + (EARTH_RADIUS + top) ** 2 - r0 * r0)
+	ds = length / steps
+	sun = blackbody_linear(T)
+	m_sun = airmass(sun_elev)
+	depth_r = depth_m = 0.0
+	out = [0.0, 0.0, 0.0]
+	for i in range(steps):
+		d = (i + 0.5) * ds
+		h = math.sqrt(r0 * r0 + d * d + 2 * r0 * d * math.sin(e)) - EARTH_RADIUS
+		dr, dm = math.exp(-h / AIR_SCALE_HEIGHT), math.exp(-h / HAZE_SCALE_HEIGHT)
+		depth_r += dr * ds
+		depth_m += dm * ds
+		for c in range(3):
+			br = RAYLEIGH_SEA_LEVEL[c]
+			t_view = math.exp(-(br * depth_r + haze_sigma * depth_m))
+			t_sun = math.exp(-(br * AIR_SCALE_HEIGHT * dr + haze_sigma * HAZE_SCALE_HEIGHT * dm) * m_sun)
+			out[c] += sun[c] * t_sun * (br * dr * phase_r + haze_sigma * dm * phase_m) * t_view * ds
+	return tuple(c * math.pi for c in out)
+
+
+def exposure_for(lux):
+	return (lux / NOON_LUX) ** STEVENS_EXPONENT
 
 
 def sun_elevation(lat_deg, day_of_year, solar_hour):
@@ -256,6 +300,14 @@ def pendulum_period(length, g=G):
 	return 2 * math.pi * math.sqrt(length / g)
 
 
+def min_jerk(u):
+	return 10 * u ** 3 - 15 * u ** 4 + 6 * u ** 5
+
+
+def over_srgb(top, alpha, bg):
+	return "#" + "".join(f"{round((a * alpha + b * (1 - alpha)) * 255):02X}" for a, b in zip(hex_to_rgb(top), hex_to_rgb(bg)))
+
+
 def css_linear(fn, duration, tolerance=0.005, end=None):
 	"""CSS linear() easing that samples fn over [0, duration], with enough points for the tolerance. Returns (css, max_error)."""
 	start = fn(0.0)
@@ -286,11 +338,15 @@ def main():
 	a = sub.add_parser("oklch", help="OKLCH of hex colors")
 	a.add_argument("hex", nargs="+")
 
-	a = sub.add_parser("ramp", help="ground ramp: one light seen through equal steps of a medium")
-	a.add_argument("--light", required=True, help="hex of the light entering the medium")
+	a = sub.add_parser("ramp", help="ground ramp: lit surfaces seen through a medium at given distances")
+	a.add_argument("--light", required=True, help="hex of the light on the surface (blackbody, sun, or sky output)")
+	a.add_argument("--albedo", default="#FFFFFF", help="hex of the surface's reflectance; multiplies the light")
+	a.add_argument("--distances", type=float, nargs="*", help="metres of each step; overrides --start/--step/--steps")
+	a.add_argument("--inverse-square", type=float, metavar="REF", help="the light is a lamp REF metres from the first step; dims as (REF/r)^2")
+	a.add_argument("--white", type=float, help="kelvin the eye is adapted to")
 	a.add_argument("--background", default="#000000", help="hex the medium fades to (in-scattered light)")
-	a.add_argument("--sigma", type=float, nargs=3, required=True, help="extinction per metre for R G B")
-	a.add_argument("--step", type=float, required=True, help="metres per step")
+	a.add_argument("--sigma", type=float, nargs=3, default=[0.0, 0.0, 0.0], help="extinction per metre for R G B (see the sigma command)")
+	a.add_argument("--step", type=float, default=1.0, help="metres per step")
 	a.add_argument("--start", type=float, default=0.0, help="distance of the first step in metres")
 	a.add_argument("--steps", type=int, default=5)
 	a.add_argument("--exposure", type=float, default=1.0, help="multiplies linear light, for night scenes")
@@ -299,6 +355,9 @@ def main():
 	a.add_argument("--elevation", type=float, nargs="+", required=True)
 	a.add_argument("--altitude", type=float, default=0.0)
 	a.add_argument("--visibility", type=float, default=0.0, help="km; 0 means no haze")
+	a.add_argument("--kelvin", type=float, default=5772, help="source temperature; the moon is about 4100")
+	a.add_argument("--white", type=float, help="kelvin the eye is adapted to")
+	a.add_argument("--exposure", type=float, default=1.0, help="from the exposure command")
 
 	a = sub.add_parser("sun-elevation", help="sun elevation in degrees")
 	a.add_argument("--lat", type=float, required=True)
@@ -312,6 +371,7 @@ def main():
 	a = sub.add_parser("apca", help="APCA Lc of text on backgrounds")
 	a.add_argument("--text", required=True)
 	a.add_argument("--bg", nargs="+", required=True)
+	a.add_argument("--alpha", type=float, default=1.0, help="text opacity; the text is blended over each background in sRGB, as CSS does")
 
 	a = sub.add_parser("fall", help="release from rest in a fluid; prints tau, v_t, time to fall, CSS easing")
 	a.add_argument("--mass", type=float, required=True)
@@ -323,15 +383,23 @@ def main():
 	a.add_argument("--distance", type=float, required=True, help="metres the body travels on screen")
 	a.add_argument("--g", type=float, default=G)
 
-	a = sub.add_parser("coast", help="coast to rest after a push; prints time to 98% and CSS easing")
+	a = sub.add_parser("coast", help="coast to rest after a push; prints the stop time and CSS easing")
 	a.add_argument("--v0", type=float, required=True)
 	a.add_argument("--tau", type=float, help="linear drag time constant m / b")
 	a.add_argument("--drag-length", type=float, help="quadratic drag length 2 m / (rho Cd A)")
+	a.add_argument("--mass", type=float, help="with --rho, --cd, --area: computes the drag length")
+	a.add_argument("--rho", type=float, help="fluid density")
+	a.add_argument("--cd", type=float, default=1.0)
+	a.add_argument("--area", type=float)
+	a.add_argument("--distance", type=float, help="also print the time to travel this far")
 	a.add_argument("--until", type=float, default=0.02, help="stop when speed falls to this fraction of v0")
 
 	a = sub.add_parser("spring", help="damped spring; prints settle time and CSS easing")
-	a.add_argument("--zeta", type=float, required=True)
-	a.add_argument("--period", type=float, required=True, help="undamped natural period in seconds")
+	a.add_argument("--zeta", type=float, help="damping ratio")
+	a.add_argument("--period", type=float, help="undamped natural period in seconds")
+	a.add_argument("--mass", type=float, help="with --stiffness (N/m) and --damping (N s/m): computes zeta and period")
+	a.add_argument("--stiffness", type=float)
+	a.add_argument("--damping", type=float)
 
 	a = sub.add_parser("periods", help="natural periods")
 	a.add_argument("--wavelength", type=float, nargs="*", default=[])
@@ -339,9 +407,60 @@ def main():
 	a.add_argument("--pendulum", type=float, nargs="*", default=[])
 	a.add_argument("--roll", type=float, nargs=2, metavar=("BEAM", "GM"))
 	a.add_argument("--heave", type=float, nargs="*", default=[], help="draft in metres")
+	a.add_argument("--drift", type=float, nargs=2, metavar=("WIDTH_M", "SPEED"), help="time to cross WIDTH_M at SPEED m/s")
 	a.add_argument("--g", type=float, default=G)
 
+	a = sub.add_parser("scale", help="px per metre and the screen acceleration of gravity")
+	a.add_argument("--size-m", type=float, required=True)
+	a.add_argument("--size-px", type=float, required=True)
+	a.add_argument("--g", type=float, default=G)
+	a.add_argument("--s", type=float, default=1.0, help="time scale")
+	a.add_argument("--screen-px", type=float, help="screen width in px; prints its width in metres")
+
+	a = sub.add_parser("sigma", help="extinction per metre (R G B) of a medium")
+	a.add_argument("--air", action="store_true")
+	a.add_argument("--altitude", type=float, default=0.0)
+	a.add_argument("--visibility", type=float, default=0.0, help="km")
+	a.add_argument("--water", action="store_true", help="pure water absorption, Pope & Fry 1997")
+
+	a = sub.add_parser("sky", help="sky color by view elevation (single scattering)")
+	a.add_argument("--sun-elevation", type=float, required=True, help="degrees; for a moonlit sky give the moon")
+	a.add_argument("--view", type=float, nargs="+", required=True, help="view elevations in degrees, 0 is the horizon")
+	a.add_argument("--azimuth", type=float, default=180.0, help="degrees between view and sun; 180 looks away from the sun")
+	a.add_argument("--altitude", type=float, default=0.0)
+	a.add_argument("--visibility", type=float, default=0.0, help="km")
+	a.add_argument("--kelvin", type=float, default=5772)
+	a.add_argument("--white", type=float)
+	a.add_argument("--exposure", type=float, default=1.0)
+
+	a = sub.add_parser("exposure", help="display exposure for a scene illuminance (Stevens' power law)")
+	a.add_argument("--lux", type=float, nargs="+", required=True)
+
+	a = sub.add_parser("slide", help="slide to rest on friction (braking, a card on a desk); constant deceleration")
+	a.add_argument("--v0", type=float, required=True)
+	a.add_argument("--mu", type=float, required=True)
+	a.add_argument("--g", type=float, default=G)
+
+	a = sub.add_parser("reach", help="a move made by a person or the observer (minimum jerk)")
+	a.add_argument("--distance", type=float, required=True, help="metres, or degrees for a turn")
+	a.add_argument("--vpeak", type=float, required=True, help="peak speed in the same unit per second")
+
+	a = sub.add_parser("parallax", help="screen speed of layers relative to the nearest layer")
+	a.add_argument("--z", type=float, nargs="+", required=True, help="layer distances in metres, nearest first")
+
+	a = sub.add_parser("bounce", help="bounces after a drop")
+	a.add_argument("--e", type=float, required=True, help="coefficient of restitution")
+	a.add_argument("--height", type=float, required=True)
+	a.add_argument("--g", type=float, default=G)
+
+	a = sub.add_parser("over", help="CSS blend of a color at an opacity over backgrounds (sRGB)")
+	a.add_argument("--top", required=True)
+	a.add_argument("--alpha", type=float, nargs="+", required=True)
+	a.add_argument("--bg", required=True)
+
 	args = p.parse_args()
+	if extra(args):
+		return
 	if args.cmd == "blackbody":
 		for T in args.kelvin:
 			rgb = blackbody_linear(T)
@@ -359,19 +478,28 @@ def main():
 			L, C, H = oklch(h)
 			print(f"{h}  L {L:.4f}  C {C:.4f}  h {H:.1f}")
 	elif args.cmd == "ramp":
-		light = tuple(c * args.exposure for c in lin(args.light))
+		light = tuple(c * a * args.exposure for c, a in zip(lin(args.light), lin(args.albedo)))
 		bg = tuple(c * args.exposure for c in lin(args.background))
+		if args.white:
+			light, bg = white_balance(light, args.white), white_balance(bg, args.white)
+		distances = args.distances if args.distances else [args.start + i * args.step for i in range(args.steps)]
 		prev = None
-		for i in range(args.steps):
-			d = args.start + i * args.step
-			h = lin_to_hex(koschmieder(light, bg, args.sigma, d))
+		for d in distances:
+			obj = light
+			if args.inverse_square:
+				r = args.inverse_square + d - distances[0]
+				obj = tuple(c * (args.inverse_square / r) ** 2 for c in light)
+			h = lin_to_hex(koschmieder(obj, bg, args.sigma, d))
 			L = oklch(h)[0]
 			print(f"d {d:7.2f} m  {h}  OKLCH L {L:.4f}" + (f"  dL {L - prev:+.4f}" if prev is not None else ""))
 			prev = L
 	elif args.cmd == "sun":
 		haze = 3.912 / (args.visibility * 1000) if args.visibility else 0.0
 		for e in args.elevation:
-			print(f"elevation {e:5.1f} deg  {lin_to_hex(sun_linear(e, args.altitude, haze_sigma=haze))}  airmass {airmass(e):.2f}")
+			c = tuple(x * args.exposure for x in sun_linear(e, args.altitude, args.kelvin, haze_sigma=haze))
+			if args.white:
+				c = white_balance(c, args.white)
+			print(f"elevation {e:5.1f} deg  {lin_to_hex(c)}  airmass {airmass(e):.2f}")
 	elif args.cmd == "sun-elevation":
 		for hr in args.hour:
 			print(f"hour {hr:5.2f}  elevation {sun_elevation(args.lat, args.day, hr):6.2f} deg")
@@ -380,7 +508,8 @@ def main():
 			print(f"{ang:5.1f} deg  R {fresnel(ang, n2=args.n):.3f}")
 	elif args.cmd == "apca":
 		for b in args.bg:
-			print(f"{args.text} on {b}  Lc {apca(args.text, b):.1f}")
+			t = over_srgb(args.text, args.alpha, b)
+			print(f"{args.text} at {args.alpha} on {b} = {t}  Lc {apca(t, b):.1f}")
 	elif args.cmd == "fall":
 		global_g = args.g
 		vt, g_eff, tau = fall_params(args.mass, args.rho_body, args.rho_fluid, args.cd, args.area, args.ca)
@@ -388,6 +517,9 @@ def main():
 		if not math.isinf(vt):
 			vt = math.copysign(math.sqrt(abs(vt * vt * global_g / G)), vt)
 			tau = abs(vt / g_eff)
+		if g_eff == 0:
+			print("no net force (weightless, or the body has the fluid's density): it does not fall. Use coast for a pushed body.")
+			return
 		T = fall_time(args.distance, vt, g_eff)
 		css, err = css_linear(lambda t: fall_distance(t, vt, g_eff), T)
 		print(f"g' {g_eff:.3f} m/s^2  v_t {vt:.3f} m/s  tau {tau:.3f} s  T/tau {T / tau if not math.isinf(tau) else 0:.2f}")
@@ -396,6 +528,9 @@ def main():
 		if math.isinf(vt):
 			print("no drag: exact CSS easing is cubic-bezier(0.3333, 0, 0.6667, 0.3333)")
 	elif args.cmd == "coast":
+		if args.mass is not None:
+			args.drag_length = 2 * args.mass / (args.rho * args.cd * args.area)
+			print(f"drag length L = 2m/(rho Cd A) = {args.drag_length:.4f} m")
 		if args.tau is not None:
 			T = -args.tau * math.log(args.until)
 			fn = lambda t: coast_distance(t, args.v0, tau=args.tau)
@@ -404,8 +539,18 @@ def main():
 			fn = lambda t: coast_distance(t, args.v0, drag_length=args.drag_length)
 		css, err = css_linear(fn, T)
 		print(f"time to {args.until:.0%} of v0: {T:.3f} s  distance {fn(T):.3f} m")
+		if args.distance is not None:
+			lo, hi = 0.0, T * 1000
+			for _ in range(100):
+				mid = (lo + hi) / 2
+				lo, hi = (mid, hi) if fn(mid) < args.distance else (lo, mid)
+			print(f"time to travel {args.distance} m: {hi:.3f} s" if fn(T * 1000) >= args.distance else f"never reaches {args.distance} m")
 		print(f"CSS easing (max error {err:.4f}): {css}")
 	elif args.cmd == "spring":
+		if args.mass is not None:
+			args.period = 2 * math.pi * math.sqrt(args.mass / args.stiffness)
+			args.zeta = args.damping / (2 * math.sqrt(args.stiffness * args.mass))
+			print(f"zeta {args.zeta:.4f}  natural period {args.period:.4f} s")
 		T = spring_settle(args.zeta, args.period, tol=0.005)
 		w0 = 2 * math.pi / args.period
 		over = math.exp(-math.pi * args.zeta / math.sqrt(1 - args.zeta ** 2)) if args.zeta < 1 else 0.0
@@ -422,6 +567,58 @@ def main():
 			print(f"roll B {args.roll[0]} m GM {args.roll[1]} m  T {roll_period(*args.roll):.2f} s")
 		for d in args.heave:
 			print(f"heave draft {d} m  T {heave_period(d, g=args.g):.2f} s")
+		if args.drift:
+			print(f"drift {args.drift[0]} m at {args.drift[1]} m/s  T {args.drift[0] / args.drift[1]:.2f} s")
+
+
+def extra(args):
+	if args.cmd == "scale":
+		ppm = args.size_px / args.size_m
+		print(f"{ppm:.4f} px/m  g_px {args.g * ppm * args.s ** 2:.2f} px/s^2")
+		if args.screen_px:
+			print(f"screen {args.screen_px} px = {args.screen_px / ppm:.2f} m")
+	elif args.cmd == "sigma":
+		if args.water:
+			print("sigma 0.34 0.0565 0.0092  (pure water absorption at 650/550/450 nm, Pope & Fry 1997)")
+		else:
+			sg = sigma_air(args.altitude, args.visibility)
+			print(f"sigma {sg[0]:.4g} {sg[1]:.4g} {sg[2]:.4g}  (air at {args.altitude} m, visibility {args.visibility or 'clear'} km)")
+	elif args.cmd == "sky":
+		haze = 3.912 / (args.visibility * 1000) if args.visibility else 0.0
+		for v in args.view:
+			c = tuple(x * args.exposure for x in sky_linear(v, args.sun_elevation, args.azimuth, args.altitude, haze, args.kelvin))
+			if args.white:
+				c = white_balance(c, args.white)
+			print(f"view {v:5.1f} deg  {lin_to_hex(c)}")
+	elif args.cmd == "exposure":
+		for lx in args.lux:
+			print(f"{lx:g} lx  exposure {exposure_for(lx):.4f}")
+	elif args.cmd == "slide":
+		a_dec = args.mu * args.g
+		T = args.v0 / a_dec
+		print(f"stops in {T:.3f} s after {args.v0 ** 2 / (2 * a_dec):.3f} m")
+		print("CSS easing (exact): cubic-bezier(0.3333, 0.6667, 0.6667, 1)")
+	elif args.cmd == "reach":
+		T = 1.875 * args.distance / args.vpeak
+		css, err = css_linear(min_jerk, 1.0)
+		print(f"duration {T:.3f} s")
+		print(f"CSS easing (max error {err:.4f}): {css}")
+	elif args.cmd == "parallax":
+		for z in args.z:
+			print(f"z {z:g} m  speed ratio {args.z[0] / z:.4f}")
+	elif args.cmd == "bounce":
+		h, t, k = args.height, math.sqrt(2 * args.height / args.g), 0
+		print(f"falls {h:g} m in {t:.3f} s")
+		while h > args.height * 0.01 and k < 20:
+			h *= args.e ** 2
+			k += 1
+			print(f"bounce {k}: height {h:.4f} m, air time {2 * math.sqrt(2 * h / args.g):.3f} s")
+	elif args.cmd == "over":
+		for a in args.alpha:
+			print(f"{args.top} at {a} over {args.bg} = {over_srgb(args.top, a, args.bg)}")
+	else:
+		return False
+	return True
 
 
 if __name__ == "__main__":

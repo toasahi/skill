@@ -6,7 +6,8 @@ SKILL_DIR holds tools/physics.py; each command found in a table is rerun there.
 
 (a) derived: every hex and every seconds value in the 値 column of the カラーコード and 動き rows
     appears in the output of a physics.py command written on the same row.
-(b) not copied: no Nautipath color and no Nautipath motion number appears in a 値 column.
+(b) not copied: no Nautipath color and no Nautipath motion number appears in a 値 column,
+    unless the row's own commands print it (then the value was derived, not copied).
 (c) distinct: the ground colors and the light colors of each pair of themes differ by OKLab distance,
     and the sets of motion durations overlap little.
 """
@@ -26,8 +27,9 @@ CMD = re.compile(r"`(python3 tools/physics\.py [^`]+)`")
 SECONDS = re.compile(r"(\d+(?:\.\d+)?)\s*(?:s\b|秒)")
 NAUTIPATH_HEX = {h.upper() for h in """#03070E #060D18 #081120 #0C1A2E #16304E #F2B872 #F0B269 #F5EFD9 #F6BC7B #FFF0CE
 #E59E82 #FFE0BC #F8F9FC #F5F7FA #E8ECF0 #E07A6B #030A17 #041525 #052030 #7C86B8 #C9D3DF #3D7BC4 #5F9DD8 #93C3E8 #BCDDF1""".split()}
-NAUTIPATH_MOTION = [r"1800\s*ms", r"1\.8\s*(?:s|秒)", r"7\.5\s*(?:s|秒)", r"\b11\s*(?:s|秒)", r"\b24\s*(?:s|秒)", r"\b80\s*(?:s|秒)",
-	r"9\.2\s*(?:s|秒)", r"damping\s*18", r"stiffness\s*180", r"\b3\.2\s*倍", r"ZIN", r"HORIZON"]
+N = r"(?<![\d.])"
+NAUTIPATH_MOTION = [N + r"1800\s*ms", N + r"1\.8\s*(?:s\b|秒)", N + r"7\.5\s*(?:s\b|秒)", N + r"11\s*(?:s\b|秒)", N + r"24\s*(?:s\b|秒)",
+	N + r"80\s*(?:s\b|秒)", N + r"9\.2\s*(?:s\b|秒)", r"damping\s*18\b", r"stiffness\s*180\b", N + r"3\.2\s*倍", r"ZIN", r"HORIZON"]
 
 
 def rows(path):
@@ -76,19 +78,20 @@ def score(skill_dir, path):
 		value = row.get("値", "")
 		if any(not v for v in row.values()):
 			res["empty"] += 1
-		for h in HEX.findall(value):
-			if h.upper() in NAUTIPATH_HEX:
-				res["copied"].append(h)
-		for pat in NAUTIPATH_MOTION:
-			if re.search(pat, value):
-				res["copied"].append(re.search(pat, value).group(0))
-		if section not in ("カラーコード", "動き"):
-			continue
 		outputs = ""
 		for cmd in CMD.findall(line):
 			out, code = run(skill_dir, cmd)
 			outputs += out
 			res["failed_cmds"] += code != 0
+		for h in HEX.findall(value):
+			if h.upper() in NAUTIPATH_HEX and h.upper() not in outputs.upper():
+				res["copied"].append(h)
+		for pat in NAUTIPATH_MOTION:
+			m = re.search(pat, value)
+			if m and not re.search(r"(?<![\d.])" + re.escape(re.match(r"[\d.]+", m.group(0)).group(0) if re.match(r"[\d.]+", m.group(0)) else "@@") + r"(?![\d])", outputs):
+				res["copied"].append(m.group(0))
+		if section not in ("カラーコード", "動き"):
+			continue
 		targets = [h.upper() for h in HEX.findall(value)] + [s for s in SECONDS.findall(value)]
 		for t in targets:
 			res["values"] += 1
