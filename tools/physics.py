@@ -6,6 +6,7 @@ SI units throughout: m, s, kg, kelvin. Colors are sRGB hex.
 """
 import argparse
 import math
+import re
 
 G = 9.81
 
@@ -32,6 +33,10 @@ def lin(h):
 
 def lin_to_hex(rgb):
 	return "#" + "".join(f"{round(to_srgb(c) * 255):02X}" for c in rgb)
+
+
+def clip_note(rgb):
+	return "  (clipped: brighter than the display; lower --exposure or pick a darker surface)" if max(rgb) > 1.0 else ""
 
 
 def oklch(h):
@@ -177,16 +182,29 @@ def sky_linear(view_elev, sun_elev, azimuth_diff=180.0, altitude_m=0.0, haze_sig
 	gm = 0.76
 	phase_m = (1 - gm * gm) / (4 * math.pi * (1 + gm * gm - 2 * gm * cos_t) ** 1.5)
 	r0 = EARTH_RADIUS + altitude_m
-	top = 60000.0
-	length = -r0 * math.sin(e) + math.sqrt((r0 * math.sin(e)) ** 2 + (EARTH_RADIUS + top) ** 2 - r0 * r0)
-	ds = length / steps
+	top = EARTH_RADIUS + 60000.0
+	b = r0 * math.sin(e)
+
+	def hits(r):
+		disc = b * b - (r0 * r0 - r * r)
+		return None if disc < 0 else (-b - math.sqrt(disc), -b + math.sqrt(disc))
+
+	shell = hits(top)
+	if shell is None or shell[1] <= 0:
+		return (0.0, 0.0, 0.0)
+	start = max(0.0, shell[0])
+	end = shell[1]
+	ground = hits(EARTH_RADIUS)
+	if ground and ground[0] > start:
+		end = min(end, ground[0])
+	ds = (end - start) / steps
 	sun = blackbody_linear(T)
 	m_sun = airmass(sun_elev)
 	depth_r = depth_m = 0.0
 	out = [0.0, 0.0, 0.0]
 	for i in range(steps):
-		d = (i + 0.5) * ds
-		h = math.sqrt(r0 * r0 + d * d + 2 * r0 * d * math.sin(e)) - EARTH_RADIUS
+		d = start + (i + 0.5) * ds
+		h = max(0.0, math.sqrt(r0 * r0 + d * d + 2 * r0 * d * math.sin(e)) - EARTH_RADIUS)
 		dr, dm = math.exp(-h / AIR_SCALE_HEIGHT), math.exp(-h / HAZE_SCALE_HEIGHT)
 		depth_r += dr * ds
 		depth_m += dm * ds
@@ -317,7 +335,7 @@ def css_linear(fn, duration, tolerance=0.005, end=None):
 	while True:
 		ys = [at(i / points) for i in range(points + 1)]
 		err = max(abs(at((i + j / 8) / points) - (ys[i] + (ys[i + 1] - ys[i]) * j / 8)) for i in range(points) for j in range(1, 8))
-		if err <= tolerance or points >= 512:
+		if err <= tolerance or points >= 8192:
 			return "linear(" + ", ".join(f"{y:.4f}" for y in ys) + ")", err
 		points *= 2
 
@@ -339,11 +357,11 @@ def main():
 	a.add_argument("hex", nargs="+")
 
 	a = sub.add_parser("ramp", help="ground ramp: lit surfaces seen through a medium at given distances")
-	a.add_argument("--light", required=True, help="hex of the light on the surface (blackbody, sun, or sky output)")
+	a.add_argument("--light", required=True, help="hex of the light on the surface: a blackbody, sun, or sky output, already white-balanced")
 	a.add_argument("--albedo", default="#FFFFFF", help="hex of the surface's reflectance; multiplies the light")
 	a.add_argument("--distances", type=float, nargs="*", help="metres of each step; overrides --start/--step/--steps")
 	a.add_argument("--inverse-square", type=float, metavar="REF", help="the light is a lamp REF metres from the first step; dims as (REF/r)^2")
-	a.add_argument("--white", type=float, help="kelvin the eye is adapted to")
+	a.add_argument("--incidence", type=float, help="degrees between the light and the surface; multiplies the light by sin(angle). For level ground in sunlight, the sun's elevation")
 	a.add_argument("--background", default="#000000", help="hex the medium fades to (in-scattered light)")
 	a.add_argument("--sigma", type=float, nargs=3, default=[0.0, 0.0, 0.0], help="extinction per metre for R G B (see the sigma command)")
 	a.add_argument("--step", type=float, default=1.0, help="metres per step")
@@ -416,6 +434,7 @@ def main():
 	a.add_argument("--g", type=float, default=G)
 	a.add_argument("--s", type=float, default=1.0, help="time scale")
 	a.add_argument("--screen-px", type=float, help="screen width in px; prints its width in metres")
+	a.add_argument("--m", type=float, nargs="*", default=[], help="lengths in metres to print in px")
 
 	a = sub.add_parser("sigma", help="extinction per metre (R G B) of a medium")
 	a.add_argument("--air", action="store_true")
@@ -447,6 +466,7 @@ def main():
 
 	a = sub.add_parser("parallax", help="screen speed of layers relative to the nearest layer")
 	a.add_argument("--z", type=float, nargs="+", required=True, help="layer distances in metres, nearest first")
+	a.add_argument("--period", type=float, help="seconds the nearest layer takes to cross the screen; prints each layer's")
 
 	a = sub.add_parser("bounce", help="bounces after a drop")
 	a.add_argument("--e", type=float, required=True, help="coefficient of restitution")
@@ -457,6 +477,9 @@ def main():
 	a.add_argument("--top", required=True)
 	a.add_argument("--alpha", type=float, nargs="+", required=True)
 	a.add_argument("--bg", required=True)
+
+	a = sub.add_parser("calc", help="arithmetic for values no other command gives, e.g. calc '2*pi*6779e3/5556'")
+	a.add_argument("expr", nargs="+")
 
 	args = p.parse_args()
 	if extra(args):
@@ -479,9 +502,9 @@ def main():
 			print(f"{h}  L {L:.4f}  C {C:.4f}  h {H:.1f}")
 	elif args.cmd == "ramp":
 		light = tuple(c * a * args.exposure for c, a in zip(lin(args.light), lin(args.albedo)))
+		if args.incidence is not None:
+			light = tuple(c * math.sin(math.radians(args.incidence)) for c in light)
 		bg = tuple(c * args.exposure for c in lin(args.background))
-		if args.white:
-			light, bg = white_balance(light, args.white), white_balance(bg, args.white)
 		distances = args.distances if args.distances else [args.start + i * args.step for i in range(args.steps)]
 		prev = None
 		for d in distances:
@@ -489,9 +512,10 @@ def main():
 			if args.inverse_square:
 				r = args.inverse_square + d - distances[0]
 				obj = tuple(c * (args.inverse_square / r) ** 2 for c in light)
-			h = lin_to_hex(koschmieder(obj, bg, args.sigma, d))
+			lit = koschmieder(obj, bg, args.sigma, d)
+			h = lin_to_hex(lit)
 			L = oklch(h)[0]
-			print(f"d {d:7.2f} m  {h}  OKLCH L {L:.4f}" + (f"  dL {L - prev:+.4f}" if prev is not None else ""))
+			print(f"d {d:7.2f} m  {h}  OKLCH L {L:.4f}" + (f"  dL {L - prev:+.4f}" if prev is not None else "") + clip_note(lit))
 			prev = L
 	elif args.cmd == "sun":
 		haze = 3.912 / (args.visibility * 1000) if args.visibility else 0.0
@@ -577,6 +601,8 @@ def extra(args):
 		print(f"{ppm:.4f} px/m  g_px {args.g * ppm * args.s ** 2:.2f} px/s^2")
 		if args.screen_px:
 			print(f"screen {args.screen_px} px = {args.screen_px / ppm:.2f} m")
+		for m in args.m:
+			print(f"{m:g} m = {m * ppm:.2f} px")
 	elif args.cmd == "sigma":
 		if args.water:
 			print("sigma 0.34 0.0565 0.0092  (pure water absorption at 650/550/450 nm, Pope & Fry 1997)")
@@ -589,7 +615,7 @@ def extra(args):
 			c = tuple(x * args.exposure for x in sky_linear(v, args.sun_elevation, args.azimuth, args.altitude, haze, args.kelvin))
 			if args.white:
 				c = white_balance(c, args.white)
-			print(f"view {v:5.1f} deg  {lin_to_hex(c)}")
+			print(f"view {v:5.1f} deg  {lin_to_hex(c)}{clip_note(c)}")
 	elif args.cmd == "exposure":
 		for lx in args.lux:
 			print(f"{lx:g} lx  exposure {exposure_for(lx):.4f}")
@@ -605,7 +631,9 @@ def extra(args):
 		print(f"CSS easing (max error {err:.4f}): {css}")
 	elif args.cmd == "parallax":
 		for z in args.z:
-			print(f"z {z:g} m  speed ratio {args.z[0] / z:.4f}")
+			print(f"z {z:g} m  speed ratio {args.z[0] / z:.4f}" + (f"  crosses in {args.period * z / args.z[0]:.2f} s" if args.period else ""))
+	elif args.cmd == "bounce" and args.g == 0:
+		print("no gravity: a body that hits a surface leaves it at e times its speed and does not come back. Use coast.")
 	elif args.cmd == "bounce":
 		h, t, k = args.height, math.sqrt(2 * args.height / args.g), 0
 		print(f"falls {h:g} m in {t:.3f} s")
@@ -613,6 +641,12 @@ def extra(args):
 			h *= args.e ** 2
 			k += 1
 			print(f"bounce {k}: height {h:.4f} m, air time {2 * math.sqrt(2 * h / args.g):.3f} s")
+	elif args.cmd == "calc":
+		names = {k: getattr(math, k) for k in dir(math) if not k.startswith("_")}
+		for e in args.expr:
+			if set(e) - set("0123456789.+-*/()%, eEabcdefghijklmnopqrstuvwxyz") or re.search(r"\.\s*[a-z]", e):
+				raise SystemExit(f"calc takes arithmetic and math functions only: {e}")
+			print(f"{e} = {eval(e, {'__builtins__': {}}, names):.6g}")
 	elif args.cmd == "over":
 		for a in args.alpha:
 			print(f"{args.top} at {a} over {args.bg} = {over_srgb(args.top, a, args.bg)}")
